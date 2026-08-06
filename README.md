@@ -119,3 +119,109 @@ docker run --rm -it \
 > - Additional environment variables can be passed into the container using extra `-e VAR_NAME="value"` flags.
 
 Alternatively, run `./run_mini_swe_agent.sh` to execute the task using the pre-configured script.
+
+## Running your task on Kaggle
+
+Kaggle runs Harbor tasks whose definition and assets are delivered as **mounted Kaggle Datasets** — there is no git clone and no Docker image for you to build or push. You upload your task definition as a Kaggle Dataset, then register a benchmark task that points at a pinned version of it.
+
+To gain access to the Kaggle API that allows you to push/run these tasks on Kaggle, contact [kaggle-benchmarks@google.com](mailto:kaggle-benchmarks@google.com) from the email associated with your Kaggle user so we can review the request and grant access. After you're confirmed to have been granted access, follow the instructions below to use the API. **NOTE: This feature is currently under active development and the API is subject to change as needed.**
+
+### 1. Push your task definition as a Kaggle Dataset
+
+Your datasets can be private — Kaggle resolves them against your own read access, so no registry permissions or service-account grants are needed. Upload the repository root as a single dataset so that every task under `tasks/` (and shared code such as `agents/`) travels together:
+
+```bash
+# From the repository root. Creates dataset-metadata.json — edit the `id`
+# field to "<your-kaggle-username>/<dataset-slug>" before uploading.
+kaggle datasets init -p .
+
+# First upload. Use `-r tar` so the nested task directories are preserved
+# rather than skipped.
+kaggle datasets create -p . -r tar
+
+# Every subsequent change to a task creates a new version.
+kaggle datasets version -p . -r tar -m "Update hello-world verifier"
+```
+
+Any data your task needs at run time that isn't part of the task definition (large binaries, private corpora, model weights) should be uploaded as **separate** datasets the same way. They get mounted alongside the definition at paths you choose.
+
+Note the version number of each upload — the API requires it.
+
+### 2. Register the task
+
+Using the same API key you generated in [Generating your Kaggle Credentials](#generating-your-kaggle-credentials), send a POST request like this:
+
+```shell
+curl -X POST https://www.kaggle.com/api/v1/benchmarks/tasks/push \
+  -H "Authorization: Bearer KGAT_..." \
+  -H "Content-Type: application/json" -d '{ ... }'
+```
+
+Use the following payload for **either** new tasks **or** updates to existing tasks (which produce new versions). JSON does not support comments — strip them before sending:
+
+```json
+{
+  // This is a unique slug that you determine. If a task that you own already
+  // exists under this slug, a new version will be created.
+  "slug": "my-harbor-task",
+  "definition": {
+    "harborKaggleDatasets": {
+      // The dataset holding your task definition (task.toml, environment/,
+      // tests/, solution/, instruction.md).
+      "definitionSource": {
+        // NOTE: The "/versions/N" segment is REQUIRED. Requests without an
+        // explicit version are rejected — a task must be pinned and
+        // reproducible, so there is no "latest" equivalent here.
+        "datasetVersionSlug": "my-username/kaggle-benchmark-starter-template/versions/1",
+        // Sub-directory within the dataset that contains task.toml. Omit (or
+        // leave empty) when task.toml sits at the dataset root.
+        "subPath": "tasks/hello-world"
+      },
+      // Optional. Additional datasets mounted read-only into the container at
+      // paths you choose, so a task ported from local development can keep
+      // reading from the paths it already expects.
+      "mounts": [
+        {
+          "datasetVersionSlug": "my-username/my-asset-data/versions/3",
+          "mountPath": "/data/asset-a"
+        }
+      ]
+    }
+  }
+}
+```
+
+Mount rules worth knowing before you pick paths:
+
+- The task-definition dataset is mounted for you at `/kaggle/input/<dataset-slug>`, and `KAGGLE_TASK_DEFINITION_PATH` is set to that path plus your `subPath`. You do not specify a `mountPath` for it.
+- Asset `mountPath` values must be absolute, may only contain letters, digits, `-`, `_`, `.` and `/`, and must be unique across the mount list.
+- Paths owned by the platform are rejected: `/var/lib/docker`, `/kaggle/working`, the injected-secrets directory, and the reserved `/kaggle/input`, `/kaggle/src` and `/kaggle/lib` roots.
+- All mounts are read-only. Write your outputs to `/kaggle/working`.
+- The number of asset mounts per task version is capped by the same site limit that applies to notebook data sources.
+
+Your read access to every referenced dataset version is re-checked on **every run**, against whoever invokes the run rather than whoever created the task. If a dataset is made private or access is revoked after the task is registered, later runs fail rather than silently falling back to a different version. Sharing a task does not share its datasets — collaborators need their own read access to each one.
+
+> **Note:** Unlike the Docker-image task type, the dataset-backed definition does not currently accept `envVariables`, `secrets`, `description`, or `title`. Task-level configuration belongs in `task.toml` — declare anything your task or verifier needs under `[environment.env]` and `[verifier.env]`.
+
+### 3. Run it and read the logs
+
+Schedule runs against one or more models:
+
+```shell
+curl -X POST https://www.kaggle.com/api/v1/benchmarks/tasks/schedule \
+  -H "Authorization: Bearer KGAT_..." \
+  -H "Content-Type: application/json" \
+  -d '{
+        "taskSlugs": [{ "taskSlug": "my-harbor-task" }],
+        "modelVersionSlugs": ["claude-sonnet-4-6-default"]
+      }'
+```
+
+Then use the Kaggle CLI to fetch logs from the run:
+
+```shell
+# Replace my-harbor-task with the unique slug you used above.
+kaggle benchmarks tasks logs my-harbor-task
+```
+
+If you run into any unexpected problems, reach out to your Kaggle engineer (or [kaggle-benchmarks@google.com](mailto:kaggle-benchmarks@google.com) if you aren't sure who that would be) so we can help investigate. As mentioned above, this is an API under development so we may encounter some bugs along the way.
